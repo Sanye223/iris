@@ -101,7 +101,8 @@ pub(super) trait VideoSurfaceBackend: Sized {
 
     /// The logical rectangle and its backing scale come from the same layout.
     /// An absent scale preserves the attachment's current backing scale.
-    fn set_frame(&mut self, rect: [f64; 4], scale: Option<f64>);
+    /// The displayed video dimensions include pixel aspect and rotation.
+    fn set_frame(&mut self, rect: [f64; 4], scale: Option<f64>, video_size: Option<(f32, f32)>);
 
     /// Refresh display-dependent resources even when the viewport did not move.
     fn sync_display(&mut self, scale: f64);
@@ -175,8 +176,13 @@ impl VideoSurface {
         self.0.set_photos(planes)
     }
 
-    pub(crate) fn set_frame(&mut self, rect: [f64; 4], scale: Option<f64>) {
-        self.0.set_frame(rect, scale);
+    pub(crate) fn set_frame(
+        &mut self,
+        rect: [f64; 4],
+        scale: Option<f64>,
+        video_size: Option<(f32, f32)>,
+    ) {
+        self.0.set_frame(rect, scale, video_size);
     }
 
     pub(crate) fn sync_display(&mut self, scale: f64) {
@@ -313,7 +319,7 @@ mod tests {
             self.redraws.set(self.redraws.get() + 1);
         }
 
-        fn set_frame(&mut self, rect: [f64; 4], scale: Option<f64>) {
+        fn set_frame(&mut self, rect: [f64; 4], scale: Option<f64>, _: Option<(f32, f32)>) {
             self.frame.set(rect);
             if let Some(scale) = scale {
                 self.scale = scale;
@@ -332,7 +338,7 @@ mod tests {
     #[test]
     fn video_surface_delegates_through_shared_backend_trait() {
         fn exercise<B: VideoSurfaceBackend>(surface: &mut B) -> bool {
-            surface.set_frame([10.0, 20.0, 1280.0, 720.0], Some(1.75));
+            surface.set_frame([10.0, 20.0, 1280.0, 720.0], Some(1.75), None);
             #[cfg(any(debug_assertions, feature = "devtools"))]
             {
                 surface.debug_force_device_reset()

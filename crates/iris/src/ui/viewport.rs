@@ -276,7 +276,7 @@ impl Viewport {
         self.rect.set(None);
         self.layout_height.set(None);
         if hidden && let Some(v) = self.video.borrow_mut().as_mut() {
-            v.set_frame([0.; 4], None);
+            v.set_frame([0.; 4], None, None);
         }
     }
 
@@ -757,7 +757,11 @@ impl WindowShell {
 }
 
 /// Reports the viewport's pixel bounds to the native video surface.
-fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement + use<> {
+fn bounds_probe(
+    model: &Entity<WindowShell>,
+    vp: &Viewport,
+    video_size: Option<(f32, f32)>,
+) -> impl IntoElement + use<> {
     let last_rect = vp.rect.clone();
     let last_layout_height = vp.layout_height.clone();
     let last_window_size = vp.window_size.clone();
@@ -813,7 +817,7 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
             {
                 // Publish one complete layout. A transient invalid probe retains the
                 // previous finite bounds, even when the window size or DPI changes.
-                v.set_frame(rect, next.scale);
+                v.set_frame(rect, next.scale, video_size);
             }
             let weak = model_weak.clone();
             window.on_next_frame(move |w, cx| {
@@ -1008,7 +1012,7 @@ pub(in crate::ui) fn render_viewport(
     let t = ThemeTokens::of(cx);
     let m = model.read(cx);
     let vp = m.active();
-    let probe = bounds_probe(model, vp);
+    let probe = bounds_probe(model, vp, m.active_video_display_size());
 
     let session = m.playback_view();
     let kind = session.kind();

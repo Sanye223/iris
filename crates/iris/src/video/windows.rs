@@ -25,8 +25,9 @@ use windows::Win32::{
         },
         DirectComposition::{
             DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD,
-            DCompositionCreateDevice, IDCompositionDevice, IDCompositionScaleTransform,
-            IDCompositionTarget, IDCompositionTransform, IDCompositionVisual,
+            DCompositionCreateDevice, IDCompositionClip, IDCompositionDevice,
+            IDCompositionScaleTransform, IDCompositionTarget, IDCompositionTransform,
+            IDCompositionVisual,
         },
         Dwm::DwmFlush,
         Dxgi::{
@@ -61,6 +62,7 @@ fn render_timeout(retry: bool, photo: bool, elapsed: Duration) -> Option<Duratio
 struct Layout {
     rect: [f64; 4],
     scale: f64,
+    video_size: Option<(f32, f32)>,
     monitor_check: u64,
     #[cfg(any(debug_assertions, feature = "devtools"))]
     force_reset: bool,
@@ -117,6 +119,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
         let layout = Arc::new(Mutex::new(Layout {
             rect: [0., 0., 1., 1.],
             scale,
+            video_size: None,
             monitor_check: 0,
             #[cfg(any(debug_assertions, feature = "devtools"))]
             force_reset: false,
@@ -395,11 +398,12 @@ impl VideoSurfaceBackend for WinVideoSurface {
         true
     }
 
-    fn set_frame(&mut self, rect: [f64; 4], scale: Option<f64>) {
+    fn set_frame(&mut self, rect: [f64; 4], scale: Option<f64>, video_size: Option<(f32, f32)>) {
         // A monitor transition may change both dimensions and DPI. The worker
         // can wake from mpv independently, so publish both under the same lock.
         let mut layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
         layout.rect = rect;
+        layout.video_size = video_size;
         if let Some(scale) = scale
             && scale.is_finite()
             && scale > 0.
@@ -818,6 +822,34 @@ impl Renderer {
             SwapAction::Confirm => return self.confirm_photo_present(handoff, pending),
             SwapAction::Render | SwapAction::Clear => {}
         }
+        // Moving the popup immediately also changes its clip. Place the
+        // retained image before allocating or drawing a larger back buffer.
+        if size_changed
+            && self.has_frame
+            && self.visual_attached
+            && let Some(video) = layout.video_size
+            && let Some((scale, dx, dy)) = retained_frame_fit(self.size, size, video)
+        {
+            // SAFETY: This thread exclusively owns the visual tree. Clip the
+            // transformed letterbox to the new viewport, including sidebars.
+            unsafe {
+                let transform = self.comp.CreateScaleTransform()?;
+                transform.SetScaleX2(scale)?;
+                transform.SetScaleY2(scale)?;
+                let clip = self.comp.CreateRectangleClip()?;
+                clip.SetLeft2(-dx / scale)?;
+                clip.SetTop2(-dy / scale)?;
+                clip.SetRight2((size.0 as f32 - dx) / scale)?;
+                clip.SetBottom2((size.1 as f32 - dy) / scale)?;
+                let bounds: &IDCompositionClip = &clip;
+                self.visual.SetClip(bounds)?;
+                let affine: &IDCompositionTransform = &transform;
+                self.visual.SetTransform(affine)?;
+                self.visual.SetOffsetX2(ox + dx)?;
+                self.visual.SetOffsetY2(oy + dy)?;
+                self.comp.Commit()?;
+            }
+        }
         // ResizeBuffers discards the displayed buffers before a replacement
         // is ready. Keep the old chain bound and publish the first new buffer
         // and its offsets in a single DComp commit. Steady playback reuses it.
@@ -874,18 +906,19 @@ impl Renderer {
                 }
             }
             unsafe {
-                if let Some(new_swap) = &replacement {
-                    self.visual.SetContent(new_swap)?;
-                }
+                // Restate the intended content on a retry too. An earlier
+                // SetContent may have succeeded before a later operation failed.
+                self.visual.SetTransform(None::<&IDCompositionTransform>)?;
+                self.visual.SetClip(None::<&IDCompositionClip>)?;
+                self.visual.SetContent(swap)?;
                 self.visual.SetOffsetX2(ox)?;
                 self.visual.SetOffsetY2(oy)?;
                 self.attach_visual(false)?;
                 self.comp.Commit()?;
             }
             if let Some(new_swap) = replacement {
-                // Keep the outgoing chain alive until the compositor has
-                // processed SetContent. This wait never holds the layout lock.
-                unsafe { self.comp.WaitForCommitCompletion()? };
+                // Commit accepted the replacement. Retire the old chain now,
+                // without stalling the next resize on a desktop-wide flush.
                 self.swap = new_swap;
                 self.size = size;
             }
@@ -934,6 +967,25 @@ fn client_pixel_size(hwnd: HWND) -> Option<(u32, u32)> {
     } else {
         None
     }
+}
+
+/// Map the previous letterboxed image into the next viewport without
+/// stretching the picture. Both viewports use mpv's centered aspect fit.
+fn retained_frame_fit(
+    old: (u32, u32),
+    new: (u32, u32),
+    (vw, vh): (f32, f32),
+) -> Option<(f32, f32, f32)> {
+    if !vw.is_finite() || !vh.is_finite() || vw <= 0. || vh <= 0. {
+        return None;
+    }
+    let fit = |(w, h): (u32, u32)| (w as f32 / vw).min(h as f32 / vh);
+    let ratio = fit(new) / fit(old);
+    (ratio.is_finite() && ratio > 0.).then_some((
+        ratio,
+        (new.0 as f32 - old.0 as f32 * ratio) * 0.5,
+        (new.1 as f32 - old.1 as f32 * ratio) * 0.5,
+    ))
 }
 
 fn physical_rect(
@@ -1086,10 +1138,29 @@ mod tests {
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn retained_video_edges_track_the_new_client_before_the_first_resized_frame() {
+        let windowed = (1280, 800);
+        let maximized = (1920, 1040);
+        let video = (3840., 2160.);
+        let (scale, left, top) = super::retained_frame_fit(windowed, maximized, video).unwrap();
+        assert!((left - 35.556).abs() < 0.01 && (top + 40. * scale).abs() < 0.01);
+        assert!((left + 1280. * scale - 1884.444).abs() < 0.01);
+        let (back, x, y) = super::retained_frame_fit(maximized, windowed, video).unwrap();
+        assert!((x + back * left).abs() < 0.01 && (y - 40.).abs() < 0.01);
+        assert!((scale * back - 1.).abs() < 0.001);
+        assert_eq!(
+            super::retained_frame_fit(windowed, (640, 400), (1080., 1920.)),
+            Some((0.5, 0., 0.))
+        );
+        assert!(super::retained_frame_fit(windowed, maximized, (0., f32::NAN)).is_none());
+    }
+
     fn initial_layout() -> Layout {
         Layout {
             rect: [0., 0., 1280., 720.],
             scale: 1.,
+            video_size: None,
             monitor_check: 0,
             #[cfg(any(debug_assertions, feature = "devtools"))]
             force_reset: false,
@@ -1142,15 +1213,15 @@ mod tests {
         let rect = [24., 18., 800., 480.];
         surface.sync_display(1.5);
         assert_eq!(surface.layout.lock().unwrap().scale, 1.);
-        surface.set_frame(rect, Some(1.5));
+        surface.set_frame(rect, Some(1.5), Some((1920., 1080.)));
         assert!(rx.try_recv().is_ok());
         let published = *surface.layout.lock().unwrap();
         assert_eq!((published.rect, published.scale), (rect, 1.5));
         assert!(published.monitor_check > 0);
-        surface.set_frame([0.; 4], None);
+        surface.set_frame([0.; 4], None, None);
         let hidden = *surface.layout.lock().unwrap();
         assert_eq!((hidden.rect, hidden.scale), ([0.; 4], 1.5));
-        surface.set_frame(rect, Some(1.5));
+        surface.set_frame(rect, Some(1.5), Some((1920., 1080.)));
         assert_eq!(surface.layout.lock().unwrap().rect, rect);
     }
 

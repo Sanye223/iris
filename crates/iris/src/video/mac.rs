@@ -746,7 +746,12 @@ impl VideoSurfaceBackend for MacVideoSurface {
     /// Places the video view over the video area, given in GPUI window
     /// coordinates (logical points, top-left origin). mpv's OSD and subtitles
     /// then live inside this rect, letterbox bars included.
-    fn set_frame(&mut self, [x, y, w, h]: [f64; 4], scale: Option<f64>) {
+    fn set_frame(
+        &mut self,
+        [x, y, w, h]: [f64; 4],
+        scale: Option<f64>,
+        _video_size: Option<(f32, f32)>,
+    ) {
         if let Some(scale) = scale {
             self.sync_display(scale);
         }
