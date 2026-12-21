@@ -5,7 +5,6 @@
 
 mod photo;
 
-use std::cell::Cell;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,7 +32,7 @@ use windows::Win32::{
         Dxgi::{
             Common::*, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
             DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-            DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
             IDXGIFactory2, IDXGISwapChain1,
         },
     },
@@ -68,13 +67,25 @@ struct Layout {
     stopped: bool,
 }
 
+impl Layout {
+    fn discard_if_superseded(self, latest: &Self, committed: &mut Option<Self>) -> bool {
+        if !latest.stopped && self.rect == latest.rect && self.scale == latest.scale {
+            return false;
+        }
+        // The discarded chain may hold mpv's only new frame. Even if the
+        // requested size returned to the previously committed A (A→B→A),
+        // the next wake must redraw mpv's retained frame, not confirm A.
+        *committed = None;
+        true
+    }
+}
+
 pub(super) struct WinVideoSurface {
     layout: Arc<Mutex<Layout>>,
     photos: Arc<Mutex<photo::Requests>>,
     wake: mpsc::SyncSender<()>,
     worker: Option<JoinHandle<()>>,
     underlay: Option<crate::platform::WinVideoUnderlay>,
-    scale: Cell<f64>,
     last_monitor_check: Instant,
 }
 
@@ -318,7 +329,6 @@ impl VideoSurfaceBackend for WinVideoSurface {
                     wake,
                     worker: Some(worker),
                     underlay: Some(underlay),
-                    scale: Cell::new(scale),
                     last_monitor_check: Instant::now(),
                 },
                 reset_rx,
@@ -339,7 +349,7 @@ impl VideoSurfaceBackend for WinVideoSurface {
             .update(planes);
         if changed && accepted && !planes.is_empty() {
             // A new still may arrive long after the last window event.
-            self.update_display(None);
+            self.request_monitor_check();
         }
         if changed
             && matches!(
@@ -385,35 +395,40 @@ impl VideoSurfaceBackend for WinVideoSurface {
         true
     }
 
-    fn set_frame(&self, x: f64, y: f64, w: f64, h: f64) {
-        // Publish a complete viewport, even if a monitor or native size
-        // change produced the same logical bounds. Wakes are coalesced.
-        self.layout
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .rect = [x, y, w, h];
+    fn set_frame(&mut self, rect: [f64; 4], scale: Option<f64>) {
+        // A monitor transition may change both dimensions and DPI. The worker
+        // can wake from mpv independently, so publish both under the same lock.
+        let mut layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
+        layout.rect = rect;
+        if let Some(scale) = scale
+            && scale.is_finite()
+            && scale > 0.
+            && scale != layout.scale
+        {
+            layout.scale = scale;
+            layout.monitor_check = layout.monitor_check.wrapping_add(1);
+            self.last_monitor_check = Instant::now();
+        }
+        drop(layout);
         self.request_redraw();
     }
 
-    fn set_scale(&mut self, scale: f64) {
-        let scale_valid = scale.is_finite() && scale > 0.;
-        let scale_changed = scale_valid && self.scale.replace(scale) != scale;
-        if self.update_display(scale_changed.then_some(scale)) {
+    fn sync_display(&mut self, _scale: f64) {
+        // Window events can precede layout. Refresh ICC without changing
+        // the scale of a viewport sampled on the previous display.
+        if self.request_monitor_check() {
             self.request_redraw();
         }
     }
 }
 
 impl WinVideoSurface {
-    fn update_display(&mut self, scale: Option<f64>) -> bool {
-        if scale.is_none() && self.last_monitor_check.elapsed() < MONITOR_POLL_INTERVAL {
+    fn request_monitor_check(&mut self) -> bool {
+        if self.last_monitor_check.elapsed() < MONITOR_POLL_INTERVAL {
             return false;
         }
         self.last_monitor_check = Instant::now();
         let mut layout = self.layout.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(scale) = scale {
-            layout.scale = scale;
-        }
         layout.monitor_check = layout.monitor_check.wrapping_add(1);
         true
     }
@@ -496,9 +511,9 @@ fn skip_render_update(render: &RenderContext) -> iris_mpv::Result<bool> {
 }
 
 /// Present queues work. DComp can commit the visual while the GPU is still
-/// drawing the first replacement buffer. Drain only this device's rendering
-/// before the desktop flush, once per mpv photo load.
-fn wait_for_photo_render(device: &ID3D11Device) -> Result<()> {
+/// drawing the first replacement buffer. Fence only the render device on
+/// a chain change or photo handoff. Steady video never waits on this event.
+fn wait_for_render(device: &ID3D11Device) -> Result<()> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows::Win32::{Foundation::HANDLE, Graphics::Dxgi::IDXGIDevice2};
     use windows_sys::Win32::{
@@ -520,7 +535,7 @@ fn wait_for_photo_render(device: &ID3D11Device) -> Result<()> {
         // pending for normal frame recovery if rendering has not finished.
         match WaitForSingleObject(event.as_raw_handle(), 2000) {
             WAIT_OBJECT_0 => device.GetDeviceRemovedReason()?,
-            WAIT_TIMEOUT => anyhow::bail!("photo GPU work timed out"),
+            WAIT_TIMEOUT => anyhow::bail!("GPU work timed out"),
             _ => return Err(std::io::Error::last_os_error().into()),
         }
     }
@@ -649,7 +664,9 @@ impl Renderer {
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 3,
             Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            // CreateSwapChainForComposition requires flip sequential. Preserve
+            // the last displayed buffer while another chain replaces it.
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
             ..Default::default()
         };
@@ -843,11 +860,16 @@ impl Renderer {
         // Commit visual offset *after* presenting the resized buffer so DComp
         // does not briefly display a stale-sized frame at the new offset.
         if immediate_present {
+            if replacement.is_some() {
+                // Present enqueues the first buffer independently of DComp.
+                // Do not expose it until the GPU has finished rendering it.
+                wait_for_render(&self._device)?;
+            }
             // A newer request already queued a wake. Never bind a replacement
             // rendered for obsolete geometry during a burst of resize events.
             {
                 let current = latest.lock().unwrap_or_else(PoisonError::into_inner);
-                if current.stopped || current.rect != layout.rect || current.scale != layout.scale {
+                if layout.discard_if_superseded(&current, &mut self.layout) {
                     return Ok(());
                 }
             }
@@ -861,6 +883,9 @@ impl Renderer {
                 self.comp.Commit()?;
             }
             if let Some(new_swap) = replacement {
+                // Keep the outgoing chain alive until the compositor has
+                // processed SetContent. This wait never holds the layout lock.
+                unsafe { self.comp.WaitForCommitCompletion()? };
                 self.swap = new_swap;
                 self.size = size;
             }
@@ -884,7 +909,7 @@ impl Renderer {
             // all locks, once per photo handoff, never during normal video.
             unsafe {
                 self.comp.WaitForCommitCompletion()?;
-                wait_for_photo_render(&self._device)?;
+                wait_for_render(&self._device)?;
                 DwmFlush()?;
             }
             pending
@@ -1053,8 +1078,81 @@ fn monitor_profile(monitor: isize) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DisplayProfile, MONITOR_POLL_INTERVAL, physical_rect, render_timeout};
-    use std::time::Duration;
+    use super::{
+        DisplayProfile, Layout, MONITOR_POLL_INTERVAL, WinVideoSurface, physical_rect,
+        render_timeout,
+    };
+    use crate::video::{SwapAction, VideoSurfaceBackend};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    fn initial_layout() -> Layout {
+        Layout {
+            rect: [0., 0., 1280., 720.],
+            scale: 1.,
+            monitor_check: 0,
+            #[cfg(any(debug_assertions, feature = "devtools"))]
+            force_reset: false,
+            stopped: false,
+        }
+    }
+
+    #[test]
+    fn discarded_resize_redraws_the_only_paused_frame_even_at_the_original_size() {
+        let a = initial_layout();
+        for b in [
+            Layout {
+                rect: [0., 0., 1920., 1080.],
+                ..a
+            },
+            Layout { scale: 1.5, ..a },
+        ] {
+            let mut committed = Some(a);
+            assert!(b.discard_if_superseded(&a, &mut committed));
+            for handoff in [false, true] {
+                assert_eq!(
+                    SwapAction::for_update(false, true, committed.is_none(), handoff),
+                    SwapAction::Render,
+                );
+            }
+        }
+        let mut committed = Some(a);
+        assert!(!a.discard_if_superseded(
+            &Layout {
+                monitor_check: 1,
+                ..a
+            },
+            &mut committed
+        ));
+        assert!(committed.is_some());
+        assert!(a.discard_if_superseded(&Layout { stopped: true, ..a }, &mut committed));
+    }
+
+    #[test]
+    fn dpi_and_rect_are_published_together_and_hide_preserves_scale() {
+        let (wake, rx) = mpsc::sync_channel(2);
+        let mut surface = WinVideoSurface {
+            layout: Arc::new(Mutex::new(initial_layout())),
+            photos: Default::default(),
+            wake,
+            worker: None,
+            underlay: None,
+            last_monitor_check: Instant::now(),
+        };
+        let rect = [24., 18., 800., 480.];
+        surface.sync_display(1.5);
+        assert_eq!(surface.layout.lock().unwrap().scale, 1.);
+        surface.set_frame(rect, Some(1.5));
+        assert!(rx.try_recv().is_ok());
+        let published = *surface.layout.lock().unwrap();
+        assert_eq!((published.rect, published.scale), (rect, 1.5));
+        assert!(published.monitor_check > 0);
+        surface.set_frame([0.; 4], None);
+        let hidden = *surface.layout.lock().unwrap();
+        assert_eq!((hidden.rect, hidden.scale), ([0.; 4], 1.5));
+        surface.set_frame(rect, Some(1.5));
+        assert_eq!(surface.layout.lock().unwrap().rect, rect);
+    }
 
     #[test]
     fn photo_poll_does_not_restart_on_each_render_wake_or_wake_idle_video() {

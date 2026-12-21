@@ -276,7 +276,7 @@ impl Viewport {
         self.rect.set(None);
         self.layout_height.set(None);
         if hidden && let Some(v) = self.video.borrow_mut().as_mut() {
-            v.set_frame(0.0, 0.0, 0.0, 0.0);
+            v.set_frame([0.; 4], None);
         }
     }
 
@@ -807,20 +807,13 @@ fn bounds_probe(model: &Entity<WindowShell>, vp: &Viewport) -> impl IntoElement 
             if delta.scale_changed {
                 last_scale.set(next.scale);
             }
-            if let Some(v) = video.borrow_mut().as_mut() {
-                if delta.scale_changed {
-                    v.set_scale(scale);
-                }
-                if delta.frame_changed() {
-                    // A window resize may require reapplying the last frame even when this
-                    // probe delivered an invalid rectangle.  Never forward that transient
-                    // NaN/Inf rectangle to the native compositor.  `next.rect` is either the
-                    // newly accepted finite bounds or the previous finite bounds retained by
-                    // `probe_surface_delta`.
-                    if let Some(VideoRect([x, y, w, h])) = next.rect {
-                        v.set_frame(x, y, w, h);
-                    }
-                }
+            if delta.any()
+                && let Some(VideoRect(rect)) = next.rect
+                && let Some(v) = video.borrow_mut().as_mut()
+            {
+                // Publish one complete layout. A transient invalid probe retains the
+                // previous finite bounds, even when the window size or DPI changes.
+                v.set_frame(rect, next.scale);
             }
             let weak = model_weak.clone();
             window.on_next_frame(move |w, cx| {
@@ -1471,10 +1464,13 @@ mod tests {
         assert!(dock_hidden.window_size_changed);
         assert!(dock_hidden.frame_changed());
 
-        // Display scale change alone updates scale without calling set_frame.
+        // DPI alone republishes the same rectangle with its new backing scale.
         let (state, dpi) = probe_surface_delta(state, docked_rect, [852., 516.], 1.0);
         assert!(dpi.scale_changed);
         assert!(!dpi.frame_changed());
+        assert!(dpi.any());
+        assert_eq!(state.rect, Some(docked_rect));
+        assert_eq!(state.scale, Some(1.0));
 
         // Non-finite scale or window size never churns or overwrites cached geometry.
         let (next, invalid) =

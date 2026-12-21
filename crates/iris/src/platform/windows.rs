@@ -677,7 +677,7 @@ fn set_window_transitions_disabled(hwnd: HWND, disabled: bool) {
     }
 }
 
-fn is_window_cloaked(hwnd: HWND) -> bool {
+fn is_window_cloaked(hwnd: HWND) -> Option<bool> {
     let mut cloaked = 0u32;
     // SAFETY: `cloaked` is writable 4-byte stack storage matching `DWMWA_CLOAKED`.
     unsafe {
@@ -688,7 +688,8 @@ fn is_window_cloaked(hwnd: HWND) -> bool {
             std::mem::size_of::<u32>() as u32,
         )
     }
-    .is_ok_and(|()| cloaked != 0)
+    .ok()
+    .map(|()| cloaked != 0)
 }
 
 /// Keep the independent video HWND on the same Windows virtual desktop as its
@@ -757,8 +758,17 @@ fn hide_underlay_hwnd(video_hwnd: HWND) {
     }
 }
 
-/// A tool window can remain visible on another desktop even when its
-/// click target has been cloaked. Never show it without verifying both.
+/// Only move the popup between desktops for a visible host. A missing
+/// cloak or desktop result is retried on the next native sync timer.
+fn can_show_underlay(
+    minimized: bool,
+    visible: bool,
+    cloaked: Option<bool>,
+    same_desktop: impl FnOnce() -> Option<bool>,
+) -> bool {
+    !minimized && visible && cloaked == Some(false) && same_desktop() == Some(true)
+}
+
 fn underlay_host_visible(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<bool> {
     // SAFETY: Both HWNDs belong to GPUI's UI thread. Never hold
     // `WIN_WINDOW_STATES` across a windowing call that may re-enter us.
@@ -767,21 +777,13 @@ fn underlay_host_visible(top_hwnd: HWND, video_hwnd: HWND) -> anyhow::Result<boo
             IsWindow(Some(top_hwnd)).as_bool() && IsWindow(Some(video_hwnd)).as_bool(),
             "video window or its host was destroyed"
         );
-        let host_cloaked = is_window_cloaked(top_hwnd);
-        if IsIconic(top_hwnd).as_bool()
-            || !IsWindowVisible(top_hwnd).as_bool()
-            || host_cloaked
-            // The video target is a separate top-level HWND. If the virtual
-            // desktop manager cannot prove that it follows the host, keep the
-            // target hidden. Continuing on `None` leaves a click-through
-            // surface behind on the wrong desktop when COM activation or a
-            // desktop move fails transiently.
-            || sync_virtual_desktop(top_hwnd, video_hwnd) != Some(true)
-        {
-            return Ok(false);
-        }
+        Ok(can_show_underlay(
+            IsIconic(top_hwnd).as_bool(),
+            IsWindowVisible(top_hwnd).as_bool(),
+            is_window_cloaked(top_hwnd),
+            || sync_virtual_desktop(top_hwnd, video_hwnd),
+        ))
     }
-    Ok(true)
 }
 
 /// All window messages and the virtual-desktop timer reconcile the same
@@ -874,7 +876,11 @@ fn sync_underlay_proposed_geometry(
 }
 
 fn is_pure_window_move(position: &WINDOWPOS) -> bool {
-    position.flags.contains(SWP_NOSIZE) && !position.flags.contains(SWP_NOMOVE)
+    // SWP_FRAMECHANGED recalculates the non-client area even without
+    // resizing the outer frame. Visibility changes use the committed rect.
+    position.flags.contains(SWP_NOSIZE)
+        && (position.flags & (SWP_NOMOVE | SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_HIDEWINDOW)).0
+            == 0
 }
 
 unsafe fn handle_wm_getminmaxinfo(hwnd: HWND, key: isize, lparam: LPARAM) {
@@ -2012,8 +2018,8 @@ pub(crate) fn toggle_maximize(window: &gpui::Window) {
             // variant lets the host commit its new outer rectangle while the
             // independent video underlay is still at the old client bounds,
             // producing the first-frame split seen on maximize and restore.
-            // Apply the state transition synchronously so WM_WINDOWPOSCHANGING
-            // can pre-position the underlay before DWM exposes the new host.
+            // Apply the state transition synchronously so WM_WINDOWPOSCHANGED
+            // reconciles the popup with the final client rect before returning.
             let _ = ShowWindow(hwnd, cmd);
         }
     }
@@ -2513,7 +2519,7 @@ mod tests {
     #[test]
     fn only_translation_can_reuse_the_current_nonclient_insets() {
         let moved = super::WINDOWPOS {
-            flags: super::SWP_NOSIZE,
+            flags: super::SWP_NOSIZE | super::SWP_NOACTIVATE | super::SWP_NOZORDER,
             ..Default::default()
         };
         assert!(super::is_pure_window_move(&moved));
@@ -2524,11 +2530,44 @@ mod tests {
         };
         assert!(!super::is_pure_window_move(&resized));
 
-        let stationary = super::WINDOWPOS {
-            flags: super::SWP_NOSIZE | super::SWP_NOMOVE,
-            ..Default::default()
-        };
-        assert!(!super::is_pure_window_move(&stationary));
+        for flag in [
+            super::SWP_NOMOVE,
+            super::SWP_FRAMECHANGED,
+            super::SWP_SHOWWINDOW,
+            super::SWP_HIDEWINDOW,
+        ] {
+            let transition = super::WINDOWPOS {
+                flags: moved.flags | flag,
+                ..moved
+            };
+            assert!(!super::is_pure_window_move(&transition));
+        }
+    }
+
+    #[test]
+    fn minimize_hide_and_cloak_never_move_the_popup_to_another_desktop() {
+        for (minimized, visible, cloaked) in [
+            (true, true, Some(false)),
+            (false, false, Some(false)),
+            (false, true, Some(true)),
+            (false, true, None),
+        ] {
+            assert!(!super::can_show_underlay(
+                minimized,
+                visible,
+                cloaked,
+                || { panic!("a hidden host must not move its popup") }
+            ));
+        }
+    }
+
+    #[test]
+    fn restoring_the_same_bounds_only_requires_desktop_confirmation() {
+        let restored = |desktop| super::can_show_underlay(false, true, Some(false), || desktop);
+        assert!(restored(Some(true)));
+        assert!(!restored(Some(false)));
+        assert!(!restored(None));
+        assert!(restored(Some(true)));
     }
 
     #[test]

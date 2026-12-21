@@ -1057,7 +1057,7 @@ impl WindowShell {
         let scale = window.scale_factor() as f64;
         self.chrome.geometry.set_scale(scale);
         if let Some(v) = self.active().video.borrow_mut().as_mut() {
-            v.set_scale(scale);
+            v.sync_display(scale);
         }
         if platform::IS_MACOS {
             self.sync_macos_traffic_lights(window, cx);
